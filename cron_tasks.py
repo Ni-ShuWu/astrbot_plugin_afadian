@@ -72,7 +72,7 @@ class CronTasks:
         while True:
             async with storage._lock:
                 await storage.flush_daily_preferences()
-                batch = await storage.get_or_start_daily_batch(day)
+                batch = await storage.get_or_start_daily_batch(day, today=datetime.now().date().isoformat())
                 if batch is None:
                     return
                 batch_day, active_umos = batch

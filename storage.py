@@ -99,25 +99,31 @@ class StorageManager:
             data["prefixes"] = str_to_list(data["prefixes"])
         return data
 
-    async def get_or_start_daily_batch(self, day: str | None) -> tuple[str, list[str]] | None:
-        """读取未完成批次，或为指定日期保存活跃绑定快照。调用方须持锁。"""
+    async def get_or_start_daily_batch(
+        self, day: str | None, *, today: str,
+    ) -> tuple[str, list[str]] | None:
+        """恢复未完成批次，或为应执行的日期保存活跃绑定快照。调用方须持锁。"""
         completed = await self.read_daily_preference(SP_DAILY_LOCK, "")
         pending = await self.read_daily_preference(SP_DAILY_PENDING)
         if pending:
-            if pending["day"] > completed:
-                return pending["day"], list(pending["keys"])
-            # 上次在写入完成日期之后、清理批次之前中断。
-            await self.write_daily_preference(SP_DAILY_PENDING, None)
+            pending_day = pending["day"]
+            if pending_day > completed:
+                return pending_day, list(pending["keys"])
+            if pending_day < today:
+                # 跨日补跑结束后接着处理今天，不回填中间停机的日期。
+                day = max(day or today, today)
         if day is None or day <= completed:
+            if pending:
+                await self.write_daily_preference(SP_DAILY_PENDING, None)
             return None
         keys = list(dict.fromkeys(await self.read_daily_preference(SP_ACTIVE_UMOS, [])))
+        # 直接替换旧批次：若保存新批次失败或被中断，重启仍能识别交接。
         await self.write_daily_preference(SP_DAILY_PENDING, {"day": day, "keys": keys})
         return day, keys
 
     async def complete_daily_batch(self, day: str) -> None:
-        """仅在批次所有绑定处理完成后调用。调用方须持锁。"""
+        """记录完成日期；下一次读取负责清理或替换批次。调用方须持锁。"""
         await self.write_daily_preference(SP_DAILY_LOCK, day)
-        await self.write_daily_preference(SP_DAILY_PENDING, None)
 
     # ── sp 数据读写 ───────────────────────────────
 

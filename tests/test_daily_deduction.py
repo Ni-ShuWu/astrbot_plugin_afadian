@@ -2,6 +2,7 @@
 
 import asyncio
 import copy
+from datetime import datetime
 import importlib
 from pathlib import Path
 import sys
@@ -48,6 +49,7 @@ class MemoryPreferences:
 class DailyDeductionTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.sp = MemoryPreferences()
+        self.now = datetime(2026, 12, 3, 0, 5)
         package = ModuleType("_afdian_daily_test")
         package.__path__ = [str(Path(__file__).resolve().parents[1])]
         services = ModuleType("_afdian_daily_test.services")
@@ -64,6 +66,10 @@ class DailyDeductionTests(unittest.IsolatedAsyncioTestCase):
         }):
             self.cron = importlib.import_module(f"{package.__name__}.cron_tasks")
             self.storage = importlib.import_module(f"{package.__name__}.storage")
+
+        clock = patch.object(self.cron, "datetime", wraps=datetime)
+        clock.start().now.side_effect = lambda: self.now
+        self.addCleanup(clock.stop)
 
     def runner(self):
         return self.cron.CronTasks(SimpleNamespace(
@@ -141,6 +147,51 @@ class DailyDeductionTests(unittest.IsolatedAsyncioTestCase):
         await self.runner()._run_daily(NEXT_DAY)
         self.assertEqual(self.sp.get("a")["l1_days"], 3)
         self.assertEqual(self.sp.get(self.storage.SP_DAILY_LOCK), NEXT_DAY)
+
+    async def test_cron_startup_after_midnight_processes_both_days(self):
+        self.seed("a", 5)
+        self.sp.put(self.storage.SP_ACTIVE_UMOS, ["a"])
+        self.sp.put(self.storage.SP_DAILY_PENDING, {"day": DAY, "keys": ["a"]})
+        self.now = datetime(2026, 12, 4, 0, 5)
+
+        async def stop_at_sleep(seconds):
+            self.assertEqual(seconds, 86100)
+            raise asyncio.CancelledError
+
+        with patch.object(self.cron.asyncio, "sleep", stop_at_sleep):
+            await self.runner().cron_daily()
+            await self.runner().cron_daily()
+        self.assertEqual(self.sp.get("a")["l1_days"], 3)
+        self.assertEqual(self.sp.get(self.storage.SP_DAILY_LOCK), NEXT_DAY)
+
+    async def test_failed_handoff_can_resume_after_another_restart(self):
+        self.seed("a", 5)
+        self.sp.put(self.storage.SP_ACTIVE_UMOS, ["a"])
+        yesterday = {"day": DAY, "keys": ["a"]}
+        self.sp.put(self.storage.SP_DAILY_PENDING, yesterday)
+        self.now = datetime(2026, 12, 4, 0, 5)
+        self.sp.fail_put = (self.storage.SP_DAILY_PENDING, {"day": NEXT_DAY, "keys": ["a"]})
+
+        with self.assertRaises(OSError):
+            await self.runner()._run_daily()
+        self.assertEqual(self.sp.get("a")["l1_days"], 4)
+        self.assertEqual(self.sp.get(self.storage.SP_DAILY_LOCK), DAY)
+        self.assertEqual(self.sp.get(self.storage.SP_DAILY_PENDING), yesterday)
+
+        self.sp.fail_put = None
+        await self.runner()._run_daily()
+        self.assertEqual(self.sp.get("a")["l1_days"], 3)
+        self.assertEqual(self.sp.get(self.storage.SP_DAILY_LOCK), NEXT_DAY)
+        self.assertIsNone(self.sp.get(self.storage.SP_DAILY_PENDING))
+
+    async def test_startup_without_pending_does_not_charge(self):
+        self.seed("a", 5)
+        self.sp.put(self.storage.SP_ACTIVE_UMOS, ["a"])
+        self.sp.put(self.storage.SP_DAILY_LOCK, DAY)
+        self.now = datetime(2026, 12, 4, 0, 5)
+        await self.runner()._run_daily()
+        self.assertEqual(self.sp.get("a")["l1_days"], 5)
+        self.assertEqual(self.sp.get(self.storage.SP_DAILY_LOCK), DAY)
 
     async def test_downgrade_cleanup_resumes_and_keeps_binding(self):
         self.seed("a", 1)
