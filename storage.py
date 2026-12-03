@@ -22,6 +22,8 @@ SP_PROCESSED_ORDERS  = "afdian_model:processed_orders"
 # 保留旧键：升级当天已经记录的批次不能重新扣减。
 SP_DAILY_LOCK        = "afdian_model:daily_lock"
 SP_DAILY_PENDING     = "afdian_model:daily_pending"
+# 与插件现有未指定范围的 sp.get/put 保持一致。
+DAILY_PREF_SCOPE = "unknown"
 
 
 class StorageManager:
@@ -74,25 +76,48 @@ class StorageManager:
 
     # ── 每日扣减去重 ───────────────────────────────
 
-    def get_or_start_daily_batch(self, day: str | None) -> tuple[str, list[str]] | None:
+    async def flush_daily_preferences(self) -> None:
+        # 新版 AstrBot 的同步写入先排队；读余额前先等其他插件操作写完。
+        flush = getattr(sp, "flush", None)
+        if flush is not None:
+            await flush()
+
+    async def read_daily_preference(self, key: str, default: Any = None) -> Any:
+        # get_async 也可能读到 put_async 失败后留下的乐观缓存。
+        # 扣减日期、余额和批次状态都只以已提交的数据库行作为依据。
+        row = await sp.db_helper.get_preference(DAILY_PREF_SCOPE, DAILY_PREF_SCOPE, key)
+        return copy.deepcopy(row.value["val"]) if row is not None else default
+
+    async def write_daily_preference(self, key: str, value: Any) -> None:
+        # 等待数据库写入成功，失败必须交给定时任务的续跑逻辑。
+        await sp.put_async(DAILY_PREF_SCOPE, DAILY_PREF_SCOPE, key, value)
+
+    async def get_daily_umo_data(self, key: str) -> dict[str, Any]:
+        data = await self.read_daily_preference(key) or {}
+        if isinstance(data, dict) and data:
+            data = self._validate_and_copy_umo_data(data)
+            data["prefixes"] = str_to_list(data["prefixes"])
+        return data
+
+    async def get_or_start_daily_batch(self, day: str | None) -> tuple[str, list[str]] | None:
         """读取未完成批次，或为指定日期保存活跃绑定快照。调用方须持锁。"""
-        completed = sp.get(SP_DAILY_LOCK, "")
-        pending = sp.get(SP_DAILY_PENDING)
+        completed = await self.read_daily_preference(SP_DAILY_LOCK, "")
+        pending = await self.read_daily_preference(SP_DAILY_PENDING)
         if pending:
             if pending["day"] > completed:
                 return pending["day"], list(pending["keys"])
             # 上次在写入完成日期之后、清理批次之前中断。
-            sp.put(SP_DAILY_PENDING, None)
+            await self.write_daily_preference(SP_DAILY_PENDING, None)
         if day is None or day <= completed:
             return None
-        keys = list(dict.fromkeys(self.get_active_umos()))
-        sp.put(SP_DAILY_PENDING, {"day": day, "keys": keys})
+        keys = list(dict.fromkeys(await self.read_daily_preference(SP_ACTIVE_UMOS, [])))
+        await self.write_daily_preference(SP_DAILY_PENDING, {"day": day, "keys": keys})
         return day, keys
 
-    def complete_daily_batch(self, day: str) -> None:
+    async def complete_daily_batch(self, day: str) -> None:
         """仅在批次所有绑定处理完成后调用。调用方须持锁。"""
-        sp.put(SP_DAILY_LOCK, day)
-        sp.put(SP_DAILY_PENDING, None)
+        await self.write_daily_preference(SP_DAILY_LOCK, day)
+        await self.write_daily_preference(SP_DAILY_PENDING, None)
 
     # ── sp 数据读写 ───────────────────────────────
 

@@ -12,7 +12,7 @@ import json
 from datetime import datetime, timedelta
 
 from .services import Services
-from .storage import SP_UMO_PREFIX, StorageManager
+from .storage import SP_ACTIVE_UMOS, SP_UMO_PREFIX, StorageManager
 from .utils import log_msg, str_to_list
 
 
@@ -71,26 +71,28 @@ class CronTasks:
         storage = self._svc.storage
         while True:
             async with storage._lock:
-                batch = storage.get_or_start_daily_batch(day)
+                await storage.flush_daily_preferences()
+                batch = await storage.get_or_start_daily_batch(day)
                 if batch is None:
                     return
                 batch_day, active_umos = batch
-                still_active = set(storage.get_active_umos())
+                still_active = set(await storage.read_daily_preference(SP_ACTIVE_UMOS, []))
                 expired = 0
                 switched = 0
                 for key in active_umos:
                     if key not in still_active:
                         continue
-                    data = storage.get_umo_data_by_key(key)
+                    data = await storage.get_daily_umo_data(key)
                     if not isinstance(data, dict) or not data:
-                        storage.remove_umo_by_key(key)
-                        storage.set_active_umos([item for item in storage.get_active_umos() if item != key])
+                        await storage.write_daily_preference(key, None)
+                        await storage.write_daily_preference(key + ":current", None)
+                        await self._remove_daily_active(key)
                         expired += 1
                         continue
 
                     if data.get("last_daily_deduction") == batch_day:
                         if data.get("active_level") == "0":
-                            self._finish_downgrade(key)
+                            await self._finish_downgrade(key)
                         continue
 
                     data = StorageManager.migrate_umo_data(data, self._svc.wire)
@@ -121,19 +123,19 @@ class CronTasks:
 
                     if should_downgrade or active_level == "0":
                         # 直接使用已读取的 data 进行降级，不再重新从 sp 读取
-                        self._apply_downgrade_to_lv0(key, data)
+                        await self._apply_downgrade_to_lv0(key, data)
                         expired += 1
                         continue
 
                     data["remaining_days"] = data.get("l1_days", 0) + data.get("l2_days", 0)
                     data["expire_time"] = (datetime.now() + timedelta(days=data["remaining_days"])).strftime("%Y-%m-%d %H:%M:%S")
-                    storage.set_umo_data_by_key(key, data)
+                    await storage.write_daily_preference(key, data)
 
-                storage.complete_daily_batch(batch_day)
+                await storage.complete_daily_batch(batch_day)
             info = f" | Switched: {switched}" if switched > 0 else ""
             log_msg(self._svc.wire, f"Daily OK | {len(active_umos)} active | Expired: {expired}{info}")
 
-    def _apply_downgrade_to_lv0(self, key: str, data: dict) -> None:
+    async def _apply_downgrade_to_lv0(self, key: str, data: dict) -> None:
         """降级用户到 Lv0，保留绑定关系，恢复默认 provider。
 
         直接使用已读取的 data 进行修改，避免重新从 sp 读取导致覆盖并发写入。
@@ -144,14 +146,14 @@ class CronTasks:
         data["l1_days"] = 0
         data["l2_days"] = 0
         data["remaining_days"] = 0
-        self._svc.storage.set_umo_data_by_key(key, data)
-        self._finish_downgrade(key)
+        await self._svc.storage.write_daily_preference(key, data)
+        await self._finish_downgrade(key)
 
-    def _finish_downgrade(self, key: str) -> None:
+    async def _finish_downgrade(self, key: str) -> None:
         """恢复默认模型并清理活跃绑定；调用方须持锁，可在续跑时调用。"""
         current_key = key + ":current"
         default_provider = self._svc.sp.get("curr_provider", "", scope="global", scope_id="global")
-        if self._svc.sp.get(current_key) and default_provider:
+        if default_provider and await self._svc.storage.read_daily_preference(current_key):
             try:
                 umo = json.loads(key.replace(SP_UMO_PREFIX, ""))
                 from astrbot.core.provider.entities import ProviderType
@@ -163,12 +165,16 @@ class CronTasks:
                         await context.provider_manager.set_provider(default_provider, ProviderType.CHAT_COMPLETION, umo)
                     asyncio.create_task(_restore())
             except (json.JSONDecodeError, KeyError):
-                self._svc.sp.put(current_key, default_provider)
+                await self._svc.storage.write_daily_preference(current_key, default_provider)
 
         # 最后清理活跃绑定，若中途写入失败，续跑仍能找到这条记录。
-        active = self._svc.storage.get_active_umos()
+        await self._remove_daily_active(key)
+
+    async def _remove_daily_active(self, key: str) -> None:
+        storage = self._svc.storage
+        active = await storage.read_daily_preference(SP_ACTIVE_UMOS, [])
         if key in active:
-            self._svc.storage.set_active_umos([item for item in active if item != key])
+            await storage.write_daily_preference(SP_ACTIVE_UMOS, [item for item in active if item != key])
 
     async def _run_poll(self, api) -> None:
         pg = 1

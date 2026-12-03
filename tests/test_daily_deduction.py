@@ -17,6 +17,8 @@ NEXT_DAY = "2026-12-04"
 class MemoryPreferences:
     def __init__(self):
         self.values = {}
+        self.cache = {}
+        self.db_helper = self
         self.fail_get = None
         self.fail_put = None
 
@@ -29,6 +31,18 @@ class MemoryPreferences:
         if (key, value) == self.fail_put:
             raise OSError("simulated SharedPreferences write failure")
         self.values[key] = copy.deepcopy(value)
+        self.cache[key] = copy.deepcopy(value)
+
+    async def get_preference(self, scope, scope_id, key):
+        assert (scope, scope_id) == ("unknown", "unknown")
+        value = self.get(key)
+        return SimpleNamespace(value={"val": value}) if key in self.values else None
+
+    async def put_async(self, scope, scope_id, key, value):
+        assert (scope, scope_id) == ("unknown", "unknown")
+        # AstrBot v4.30 updates the cache before it tries to commit.
+        self.cache[key] = copy.deepcopy(value)
+        self.put(key, value)
 
 
 class DailyDeductionTests(unittest.IsolatedAsyncioTestCase):
@@ -79,6 +93,43 @@ class DailyDeductionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([self.sp.get(k)["l1_days"] for k in ("a", "b", "new")], [4, 4, 7])
         self.assertEqual(self.sp.get(self.storage.SP_DAILY_LOCK), DAY)
         self.assertIsNone(self.sp.get(self.storage.SP_DAILY_PENDING))
+
+    async def test_retry_after_balance_write_failure_uses_committed_value(self):
+        self.seed("a", 5)
+        self.seed("b", 5)
+        self.sp.put(self.storage.SP_ACTIVE_UMOS, ["a", "b"])
+        original = self.sp.put_async
+
+        async def fail_b_once(scope, scope_id, key, value):
+            if key == "b":
+                self.sp.cache[key] = copy.deepcopy(value)
+                raise OSError("database write failed after updating the cache")
+            await original(scope, scope_id, key, value)
+
+        with patch.object(self.sp, "put_async", fail_b_once):
+            with self.assertRaises(OSError):
+                await self.runner()._run_daily(DAY)
+
+        self.assertEqual((self.sp.get("a")["l1_days"], self.sp.get("b")["l1_days"]), (4, 5))
+        self.assertEqual(self.sp.cache["b"]["l1_days"], 4)
+        self.assertIsNotNone(self.sp.get(self.storage.SP_DAILY_PENDING))
+        self.assertIsNone(self.sp.get(self.storage.SP_DAILY_LOCK))
+        await self.runner()._run_daily()
+        self.assertEqual((self.sp.get("a")["l1_days"], self.sp.get("b")["l1_days"]), (4, 4))
+        self.assertIsNone(self.sp.get(self.storage.SP_DAILY_PENDING))
+
+    async def test_failed_completion_write_retries_without_deducting_twice(self):
+        self.seed("a", 5)
+        self.sp.put(self.storage.SP_ACTIVE_UMOS, ["a"])
+        self.sp.fail_put = (self.storage.SP_DAILY_LOCK, DAY)
+        with self.assertRaises(OSError):
+            await self.runner()._run_daily(DAY)
+        self.assertEqual(self.sp.cache[self.storage.SP_DAILY_LOCK], DAY)
+        self.assertIsNone(self.sp.get(self.storage.SP_DAILY_LOCK))
+        self.sp.fail_put = None
+        await self.runner()._run_daily()
+        self.assertEqual(self.sp.get("a")["l1_days"], 4)
+        self.assertEqual(self.sp.get(self.storage.SP_DAILY_LOCK), DAY)
 
     async def test_resuming_pending_day_does_not_swallow_next_day(self):
         self.seed("a", 5)
