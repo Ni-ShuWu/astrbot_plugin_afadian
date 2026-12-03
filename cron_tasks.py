@@ -1,7 +1,7 @@
 """定时任务 —— 每日权限到期检查 + 爱发电 API 轮询。
 
 关键修复:
-- cron_daily 添加每日去重锁，防止插件重载导致重复扣减
+- 每日扣减记录未完成批次，重试及重载不会重复扣减
 - _downgrade_to_lv0 接收已修改的数据，避免重新读取 sp 导致覆盖
 - _process_single_order 使用原子操作和完整数据写入
 - 所有 read-modify-write 操作通过 storage 的锁保护
@@ -12,11 +12,12 @@ import json
 from datetime import datetime, timedelta
 
 from .services import Services
-from .storage import SP_UMO_PREFIX, StorageManager
+from .storage import SP_ACTIVE_UMOS, SP_UMO_PREFIX, StorageManager
 from .utils import log_msg, str_to_list
 
 
 POLL_INTERVAL = 3600  # 1 小时
+DAILY_RETRY_INTERVAL = 300  # 5 分钟
 
 
 class CronTasks:
@@ -26,14 +27,23 @@ class CronTasks:
         self._svc = svc
 
     async def cron_daily(self) -> None:
-        """每日零点：遍历活跃绑定，按等级递减天数，到期降级。"""
+        """启动时恢复未完批次，每日零点开始新批次，失败后继续重试。"""
+        day = None
         try:
             while True:
-                await asyncio.sleep(self._seconds_until_next_hour(0))
                 try:
-                    await self._run_daily()
+                    await self._run_daily(day)
                 except Exception as e:
-                    log_msg(self._svc.wire, f"每日零点定时任务异常: {e}", "error")
+                    log_msg(self._svc.wire, f"每日扣减失败，稍后续跑: {e}", "error")
+                    await asyncio.sleep(DAILY_RETRY_INTERVAL)
+                    continue
+                today = datetime.now().date().isoformat()
+                if day is not None and day < today:
+                    # 补跑跨过本轮零点时，接着处理今天。
+                    day = today
+                    continue
+                await asyncio.sleep(self._seconds_until_next_hour(0))
+                day = datetime.now().date().isoformat()
         except asyncio.CancelledError:
             pass  # 插件重载时静默退出
 
@@ -57,77 +67,75 @@ class CronTasks:
 
     # ── 内部 ──────────────────────────────────────
 
-    async def _run_daily(self) -> None:
-        # 每日去重：如果今日已执行过扣减，跳过
-        # 防止插件重载导致 cron_daily 重复执行
-        if not await self._svc.storage.acquire_daily_lock():
-            log_msg(self._svc.wire, "Daily SKIP | 今日已执行过扣减")
-            return
+    async def _run_daily(self, day: str | None = None) -> None:
+        storage = self._svc.storage
+        while True:
+            async with storage._lock:
+                await storage.flush_daily_preferences()
+                batch = await storage.get_or_start_daily_batch(day, today=datetime.now().date().isoformat())
+                if batch is None:
+                    return
+                batch_day, active_umos = batch
+                still_active = set(await storage.read_daily_preference(SP_ACTIVE_UMOS, []))
+                expired = 0
+                switched = 0
+                for key in active_umos:
+                    if key not in still_active:
+                        continue
+                    data = await storage.get_daily_umo_data(key)
+                    if not isinstance(data, dict) or not data:
+                        await storage.write_daily_preference(key, None)
+                        await storage.write_daily_preference(key + ":current", None)
+                        await self._remove_daily_active(key)
+                        expired += 1
+                        continue
 
-        # 整个扣减循环在同一个锁内完成，防止:
-        # 1. active_umos 快照在迭代过程中被其他协程修改
-        # 2. 每个用户单独加锁/释放锁之间的间隙导致数据不一致
-        async with self._svc.storage._lock:
-            active_umos = list(self._svc.storage.get_active_umos())
+                    if data.get("last_daily_deduction") == batch_day:
+                        if data.get("active_level") == "0":
+                            await self._finish_downgrade(key)
+                        continue
 
-        if not active_umos:
-            log_msg(self._svc.wire, "Daily OK | 0 active")
-            return
+                    data = StorageManager.migrate_umo_data(data, self._svc.wire)
+                    # 与扣减后的余额写入同一份记录，崩溃后不会扣第二次。
+                    data["last_daily_deduction"] = batch_day
+                    active_level = data.get("active_level", "1")
+                    l1_days = data.get("l1_days", 0)
+                    l2_days = data.get("l2_days", 0)
 
-        total = len(active_umos)
-        expired = 0
-        switched = 0
-        for key in active_umos:
-            async with self._svc.storage._lock:
-                data = self._svc.storage.get_umo_data_by_key(key)
-                if not isinstance(data, dict) or not data:
-                    self._svc.storage.remove_umo_by_key(key)
-                    # 已持有锁，直接操作 sp 避免死锁
-                    active = self._svc.sp.get("afdian_model:active_umos", [])
-                    if key in active:
-                        active.remove(key)
-                        self._svc.sp.put("afdian_model:active_umos", active)
-                    expired += 1
-                    continue
+                    should_downgrade = False
 
-                data = StorageManager.migrate_umo_data(data, self._svc.wire)
-                active_level = data.get("active_level", "1")
-                l1_days = data.get("l1_days", 0)
-                l2_days = data.get("l2_days", 0)
-
-                should_downgrade = False
-
-                if active_level == "2":
-                    l2_days -= 1
-                    if l2_days <= 0:
-                        if l1_days > 0:
-                            data["active_level"] = "1"
-                            data["level"] = "1"
-                            switched += 1
-                            l2_days = 0
-                        else:
+                    if active_level == "2":
+                        l2_days -= 1
+                        if l2_days <= 0:
+                            if l1_days > 0:
+                                data["active_level"] = "1"
+                                data["level"] = "1"
+                                switched += 1
+                                l2_days = 0
+                            else:
+                                should_downgrade = True
+                        data["l2_days"] = l2_days
+                    elif active_level == "1":
+                        l1_days -= 1
+                        if l1_days <= 0:
                             should_downgrade = True
-                    data["l2_days"] = l2_days
-                elif active_level == "1":
-                    l1_days -= 1
-                    if l1_days <= 0:
-                        should_downgrade = True
-                    data["l1_days"] = l1_days
+                        data["l1_days"] = l1_days
 
-                if should_downgrade:
-                    # 直接使用已读取的 data 进行降级，不再重新从 sp 读取
-                    self._apply_downgrade_to_lv0(key, data)
-                    expired += 1
-                    continue
+                    if should_downgrade or active_level == "0":
+                        # 直接使用已读取的 data 进行降级，不再重新从 sp 读取
+                        await self._apply_downgrade_to_lv0(key, data)
+                        expired += 1
+                        continue
 
-                data["remaining_days"] = data.get("l1_days", 0) + data.get("l2_days", 0)
-                data["expire_time"] = (datetime.now() + timedelta(days=data["remaining_days"])).strftime("%Y-%m-%d %H:%M:%S")
-                self._svc.storage.set_umo_data_by_key(key, data)
+                    data["remaining_days"] = data.get("l1_days", 0) + data.get("l2_days", 0)
+                    data["expire_time"] = (datetime.now() + timedelta(days=data["remaining_days"])).strftime("%Y-%m-%d %H:%M:%S")
+                    await storage.write_daily_preference(key, data)
 
-        info = f" | Switched: {switched}" if switched > 0 else ""
-        log_msg(self._svc.wire, f"Daily OK | {total} active | Expired: {expired}{info}")
+                await storage.complete_daily_batch(batch_day)
+            info = f" | Switched: {switched}" if switched > 0 else ""
+            log_msg(self._svc.wire, f"Daily OK | {len(active_umos)} active | Expired: {expired}{info}")
 
-    def _apply_downgrade_to_lv0(self, key: str, data: dict) -> None:
+    async def _apply_downgrade_to_lv0(self, key: str, data: dict) -> None:
         """降级用户到 Lv0，保留绑定关系，恢复默认 provider。
 
         直接使用已读取的 data 进行修改，避免重新从 sp 读取导致覆盖并发写入。
@@ -138,16 +146,14 @@ class CronTasks:
         data["l1_days"] = 0
         data["l2_days"] = 0
         data["remaining_days"] = 0
-        self._svc.storage.set_umo_data_by_key(key, data)
-        # unregister_umo 需要锁，但调用方已持有锁，使用同步方式操作
-        active = self._svc.sp.get("afdian_model:active_umos", [])
-        if key in active:
-            active.remove(key)
-            self._svc.sp.put("afdian_model:active_umos", active)
+        await self._svc.storage.write_daily_preference(key, data)
+        await self._finish_downgrade(key)
 
+    async def _finish_downgrade(self, key: str) -> None:
+        """恢复默认模型并清理活跃绑定；调用方须持锁，可在续跑时调用。"""
         current_key = key + ":current"
         default_provider = self._svc.sp.get("curr_provider", "", scope="global", scope_id="global")
-        if self._svc.sp.get(current_key) and default_provider:
+        if default_provider and await self._svc.storage.read_daily_preference(current_key):
             try:
                 umo = json.loads(key.replace(SP_UMO_PREFIX, ""))
                 from astrbot.core.provider.entities import ProviderType
@@ -159,7 +165,16 @@ class CronTasks:
                         await context.provider_manager.set_provider(default_provider, ProviderType.CHAT_COMPLETION, umo)
                     asyncio.create_task(_restore())
             except (json.JSONDecodeError, KeyError):
-                self._svc.sp.put(current_key, default_provider)
+                await self._svc.storage.write_daily_preference(current_key, default_provider)
+
+        # 最后清理活跃绑定，若中途写入失败，续跑仍能找到这条记录。
+        await self._remove_daily_active(key)
+
+    async def _remove_daily_active(self, key: str) -> None:
+        storage = self._svc.storage
+        active = await storage.read_daily_preference(SP_ACTIVE_UMOS, [])
+        if key in active:
+            await storage.write_daily_preference(SP_ACTIVE_UMOS, [item for item in active if item != key])
 
     async def _run_poll(self, api) -> None:
         pg = 1
@@ -268,9 +283,9 @@ class CronTasks:
         return "1"
 
     @staticmethod
-    def _seconds_until_next_hour(hour: int) -> int:
+    def _seconds_until_next_hour(hour: int) -> float:
         now = datetime.now()
         target = datetime(now.year, now.month, now.day, hour, 0, 0)
         if now >= target:
             target += timedelta(days=1)
-        return int((target - now).total_seconds())
+        return (target - now).total_seconds()
