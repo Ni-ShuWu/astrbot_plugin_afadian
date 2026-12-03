@@ -6,7 +6,6 @@
 
 import asyncio
 import copy
-import datetime
 from typing import Any, Callable
 
 from astrbot.core import sp
@@ -20,7 +19,9 @@ SP_UMO_PREFIX        = "afdian_model:umo:"
 SP_BY_AFDIAN         = "afdian_model:by_afdian:"
 SP_USER_INDEX        = "afdian_model:user_index"
 SP_PROCESSED_ORDERS  = "afdian_model:processed_orders"
-SP_DAILY_LOCK        = "afdian_model:daily_lock"   # 每日扣减去重锁
+# 保留旧键：升级当天已经记录的批次不能重新扣减。
+SP_DAILY_LOCK        = "afdian_model:daily_lock"
+SP_DAILY_PENDING     = "afdian_model:daily_pending"
 
 
 class StorageManager:
@@ -73,22 +74,25 @@ class StorageManager:
 
     # ── 每日扣减去重 ───────────────────────────────
 
-    async def acquire_daily_lock(self) -> bool:
-        """尝试获取每日扣减锁。返回 True 表示获取成功（今日尚未执行），False 表示已执行。
+    def get_or_start_daily_batch(self, day: str | None) -> tuple[str, list[str]] | None:
+        """读取未完成批次，或为指定日期保存活跃绑定快照。调用方须持锁。"""
+        completed = sp.get(SP_DAILY_LOCK, "")
+        pending = sp.get(SP_DAILY_PENDING)
+        if pending:
+            if pending["day"] > completed:
+                return pending["day"], list(pending["keys"])
+            # 上次在写入完成日期之后、清理批次之前中断。
+            sp.put(SP_DAILY_PENDING, None)
+        if day is None or day <= completed:
+            return None
+        keys = list(dict.fromkeys(self.get_active_umos()))
+        sp.put(SP_DAILY_PENDING, {"day": day, "keys": keys})
+        return day, keys
 
-        使用日期字符串作为锁值，确保每天只执行一次扣减，
-        防止插件重载导致 cron_daily 重复执行。
-
-        必须在 _lock 保护下执行，防止两个协程同时读到"今日未执行"
-        后都返回 True 的 TOCTOU 竞态。
-        """
-        async with self._lock:
-            today = datetime.date.today().isoformat()
-            current_lock = sp.get(SP_DAILY_LOCK, "")
-            if current_lock == today:
-                return False  # 今日已执行
-            sp.put(SP_DAILY_LOCK, today)
-            return True
+    def complete_daily_batch(self, day: str) -> None:
+        """仅在批次所有绑定处理完成后调用。调用方须持锁。"""
+        sp.put(SP_DAILY_LOCK, day)
+        sp.put(SP_DAILY_PENDING, None)
 
     # ── sp 数据读写 ───────────────────────────────
 
@@ -234,6 +238,7 @@ class StorageManager:
             sp.put(SP_PLAN_MAPPING, {})
             sp.put(SP_USER_INDEX, [])
             sp.put(SP_DAILY_LOCK, "")
+            sp.put(SP_DAILY_PENDING, None)
 
             log_msg(self._wire, f"全量重置完成: {stats}")
             return stats
